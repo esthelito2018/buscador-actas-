@@ -2,6 +2,7 @@
 pdfs/
 data/
 salida.txt
+*.db
 
 # Python
 __pycache__/
