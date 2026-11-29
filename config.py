@@ -9,8 +9,9 @@ CARPETA_DATOS = os.path.join(BASE_DIR, "data")
 RUTA_DB = os.path.join(CARPETA_DATOS, "actas.db")   # registro + índice (SQLite)
 RUTA_URLS = os.path.join(BASE_DIR, "urls.json")     # URLs a escanear (editable)
 
-URL_INICIAL = ("https://fi-ing.unison.mx/historial-de-acuerdos-de-sesiones-"
-               "del-h-consejo-divisional-de-ingenieria-2018-2023/")
+# Página de actas de la facultad: de aquí salen el historial (2000-2023)
+# y los acuerdos de sesiones del H. Colegio (2023 en adelante)
+URL_INICIAL = "https://fi-ing.unison.mx/actas/"
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (proyecto escolar buscador-actas)"}
 PAUSA = 1            # segundos entre peticiones al sitio

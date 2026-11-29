@@ -13,7 +13,7 @@ import json
 import os
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -24,10 +24,11 @@ from db import conectar
 from descargas import archivo_existe, descargar_actas
 
 PROFUNDIDAD_MAX = 2  # inicio (0) -> páginas de año (1) -> una página más (2)
-MAX_PAGINAS = 60     # tope de páginas HTML visitadas por cada URL inicial
+MAX_PAGINAS = 100    # tope de páginas HTML visitadas por cada URL inicial
 
-# "acta" o "actas" como palabra suelta: evita falsos positivos como "contactar"
-PATRON_ACTA = re.compile(r"(?<![a-z])actas?(?![a-z])")
+# Palabras que indican documentos de sesiones: acta(s), acuerdo(s), sesión(es).
+# Se buscan como palabra suelta para evitar falsos positivos como "contactar".
+PATRON_ACTA = re.compile(r"(?<![a-z])(actas?|acuerdos?|sesi[oó]n(es)?)(?![a-z])")
 
 
 # ---------------------------------------------------------------- URLs
@@ -80,18 +81,34 @@ def get_page_content(url):
         time.sleep(PAUSA)
 
 
+def limpiar(texto):
+    return " ".join(texto.split())  # quita saltos de línea y espacios raros
+
+
 def get_links_from_page(html_content, base_url):
-    """Regresa una lista de (url_absoluta, texto_del_enlace) sin repetidos."""
+    """
+    Regresa una lista de (url_absoluta, texto_del_enlace) sin repetidos.
+    Si la misma URL aparece en varios enlaces (ej. un icono y luego el texto
+    'ACTAS 2018'), se juntan sus textos para no perder el nombre.
+    Si ningún enlace a esa URL tiene texto visible, se usa el alt de la
+    imagen o el title del enlace.
+    """
     soup = BeautifulSoup(html_content, "html.parser")
-    links = []
-    vistos = set()
+    visibles = {}   # url -> textos visibles (en orden de aparición)
+    respaldo = {}   # url -> alt/title, por si no hay texto visible
     for a in soup.find_all("a", href=True):
         url = urljoin(base_url, a["href"]).split("#")[0]
-        texto = " ".join(a.get_text(" ").split())  # limpia espacios raros
-        if url not in vistos:
-            vistos.add(url)
-            links.append((url, texto))
-    return links
+        lista = visibles.setdefault(url, [])
+        texto = limpiar(a.get_text(" "))
+        if texto and texto not in lista:
+            lista.append(texto)
+        if not texto and url not in respaldo:
+            img = a.find("img")
+            alterno = limpiar((img.get("alt", "") if img else "") or a.get("title", ""))
+            if alterno:
+                respaldo[url] = alterno
+    return [(url, " ".join(lista) or respaldo.get(url, ""))
+            for url, lista in visibles.items()]
 
 
 def es_pdf(url):
@@ -105,7 +122,7 @@ def mismo_sitio(url, url_base):
 
 
 def menciona_acta(url, texto):
-    """True si el texto del enlace o la ruta de la URL hablan de actas."""
+    """True si el texto del enlace o la ruta de la URL hablan de actas/acuerdos/sesiones."""
     ruta = urlparse(url).path.lower()
     return bool(PATRON_ACTA.search(texto.lower()) or PATRON_ACTA.search(ruta))
 
@@ -221,6 +238,11 @@ def main():
     if args.solo_listar:
         for acta in actas:
             print(f"- {acta['texto'] or '(sin texto)'} -> {acta['url']}")
+        # Conteo por página de origen: sirve para revisar que no falte ningún año
+        print("\n--- Actas por página ---")
+        conteo = Counter(acta["pagina_origen"] for acta in actas)
+        for pagina, cantidad in sorted(conteo.items()):
+            print(f"{cantidad:4}  {pagina}")
         return
 
     print("Descargando las que falten...\n")
