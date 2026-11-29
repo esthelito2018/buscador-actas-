@@ -1,0 +1,10 @@
+# Archivos generados al correr el programa
+pdfs/
+data/
+salida.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
