@@ -1,4 +1,16 @@
-""" Funciones para hacer scraping de las páginas de actas """
+""" Recorrido de las páginas de actas y punto de entrada del scraper
+
+Uso:
+    python scraper.py                    recorre todas las URLs y descarga lo nuevo
+    python scraper.py --agregar URL      agrega una URL a urls.json (sin tocar el código)
+    python scraper.py --urls             muestra las URLs registradas
+    python scraper.py --solo-listar      recorre y muestra las actas, sin descargar
+    python scraper.py --limite 5         descarga como máximo 5 actas nuevas (pruebas)
+    python scraper.py --estado           resumen del registro y archivos faltantes
+"""
+import argparse
+import json
+import os
 import re
 import time
 from collections import deque
@@ -7,22 +19,58 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (proyecto escolar buscador-actas)"}
-PAUSA = 1            # segundos entre peticiones al sitio
-PROFUNDIDAD_MAX = 2  # inicio (0) -> páginas de año (1) -> una página más (2)
-MAX_PAGINAS = 60     # tope de páginas HTML visitadas por recorrido
+from config import HEADERS, PAUSA, RUTA_URLS, TIMEOUT, URL_INICIAL
+from db import conectar
+from descargas import archivo_existe, descargar_actas
 
-URL_INICIAL = ("https://fi-ing.unison.mx/historial-de-acuerdos-de-sesiones-"
-               "del-h-consejo-divisional-de-ingenieria-2018-2023/")
+PROFUNDIDAD_MAX = 2  # inicio (0) -> páginas de año (1) -> una página más (2)
+MAX_PAGINAS = 60     # tope de páginas HTML visitadas por cada URL inicial
 
 # "acta" o "actas" como palabra suelta: evita falsos positivos como "contactar"
 PATRON_ACTA = re.compile(r"(?<![a-z])actas?(?![a-z])")
 
 
+# ---------------------------------------------------------------- URLs
+
+def guardar_urls(urls):
+    with open(RUTA_URLS, "w", encoding="utf-8") as f:
+        json.dump({"urls": urls}, f, indent=2, ensure_ascii=False)
+
+
+def cargar_urls():
+    """Lee urls.json. Si no existe, lo crea con la URL inicial."""
+    if not os.path.exists(RUTA_URLS):
+        guardar_urls([URL_INICIAL])
+    try:
+        with open(RUTA_URLS, encoding="utf-8") as f:
+            return json.load(f).get("urls", [])
+    except (json.JSONDecodeError, OSError) as error:
+        print(f"[ERROR] No se pudo leer {RUTA_URLS}: {error}")
+        return []
+
+
+def agregar_url(url):
+    partes = urlparse(url)
+    if partes.scheme not in ("http", "https") or not partes.netloc:
+        print(f"[ERROR] URL no válida: {url}")
+        return False
+    urls = cargar_urls()
+    if url in urls:
+        print(f"La URL ya estaba registrada: {url}")
+        return False
+    urls.append(url)
+    guardar_urls(urls)
+    print(f"URL agregada: {url}")
+    print("Corre 'python scraper.py' para descargar sus actas.")
+    return True
+
+
+# ---------------------------------------------------------------- recorrido
+
 def get_page_content(url):
     """Descarga el HTML de una página. Regresa None si falla."""
     try:
-        response = requests.get(url, headers=HEADERS, timeout=15)
+        response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
         response.raise_for_status()
         return response.text
     except requests.RequestException as error:
@@ -39,7 +87,7 @@ def get_links_from_page(html_content, base_url):
     vistos = set()
     for a in soup.find_all("a", href=True):
         url = urljoin(base_url, a["href"]).split("#")[0]
-        texto = " ".join(a.get_text(" ").split())
+        texto = " ".join(a.get_text(" ").split())  # limpia espacios raros
         if url not in vistos:
             vistos.add(url)
             links.append((url, texto))
@@ -110,12 +158,84 @@ def recorrer_sitio(url_inicial):
     return list(actas.values())
 
 
-def main(url):
-    actas = recorrer_sitio(url)
+def recorrer_todas(urls):
+    """Recorre cada URL registrada y junta las actas sin repetir."""
+    todas = {}
+    for url in urls:
+        print(f"\n=== Recorriendo {url}")
+        for acta in recorrer_sitio(url):
+            todas.setdefault(acta["url"], acta)
+    return list(todas.values())
+
+
+# ---------------------------------------------------------------- reportes
+
+def mostrar_estado(con):
+    filas = con.execute("SELECT * FROM documentos").fetchall()
+    descargados = [f for f in filas if f["estado"] == "descargado"]
+    faltantes = [f for f in descargados if not archivo_existe(f["ruta_local"])]
+    errores = [f for f in filas if f["estado"] == "error"]
+
+    print(f"Documentos registrados: {len(filas)}")
+    print(f"Descargados:            {len(descargados)}")
+    print(f"Archivos faltantes:     {len(faltantes)}")
+    print(f"Con error:              {len(errores)}")
+    for f in faltantes:
+        print(f"  [FALTA] {f['nombre']} -> {f['ruta_local']}")
+    for f in errores:
+        print(f"  [ERROR] {f['nombre']} -> {f['error']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Scraper de actas en PDF")
+    parser.add_argument("--agregar", metavar="URL", help="agrega una URL a urls.json")
+    parser.add_argument("--urls", action="store_true", help="muestra las URLs registradas")
+    parser.add_argument("--solo-listar", action="store_true",
+                        help="recorre y muestra las actas sin descargarlas")
+    parser.add_argument("--limite", type=int, help="máximo de actas nuevas a descargar")
+    parser.add_argument("--estado", action="store_true", help="resumen del registro")
+    args = parser.parse_args()
+
+    if args.agregar:
+        agregar_url(args.agregar)
+        return
+
+    if args.urls:
+        for url in cargar_urls():
+            print(url)
+        return
+
+    if args.estado:
+        with conectar() as con:
+            mostrar_estado(con)
+        return
+
+    urls = cargar_urls()
+    if not urls:
+        print("No hay URLs registradas. Usa --agregar URL.")
+        return
+
+    actas = recorrer_todas(urls)
     print(f"\nSe encontraron {len(actas)} actas en total")
-    for acta in actas:
-        print(f"- {acta['texto'] or '(sin texto)'} -> {acta['url']}")
+
+    if args.solo_listar:
+        for acta in actas:
+            print(f"- {acta['texto'] or '(sin texto)'} -> {acta['url']}")
+        return
+
+    print("Descargando las que falten...\n")
+    con = conectar()
+    try:
+        resumen = descargar_actas(con, actas, limite=args.limite)
+    finally:
+        con.close()
+
+    print("\n--- Resumen ---")
+    print(f"Ya existían (no se descargaron): {resumen['existente']}")
+    print(f"Nuevas descargadas:              {resumen['nuevo']}")
+    print(f"Recuperadas (faltaba archivo):   {resumen['recuperado']}")
+    print(f"Con error:                       {resumen['error']}")
 
 
 if __name__ == "__main__":
-    main(URL_INICIAL)
+    main()
